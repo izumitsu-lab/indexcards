@@ -28,6 +28,8 @@
   <link rel="icon" href="favicon.ico" sizes="any">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <!-- Mac の Chrome で「アプリとしてインストール」できるように（manifest.webmanifest・sw.js・icon-192/512.png も同じ場所に置く） -->
+  <link rel="manifest" href="manifest.webmanifest">
   <!-- iPhone・iPad で「ホーム画面に追加」したとき：名前と、アプリのように全画面で開く設定 -->
   <meta name="apple-mobile-web-app-title" content="IndexCards">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -2793,6 +2795,10 @@
       <section class="settings-sec" data-sec="sync" aria-label="同期とバックアップ">
         <p class="set-lead">ほかの端末との同期と、控えのファイル</p>
         <div class="text-xs"><div id="syncPanel"></div></div>
+        <div id="vaultBlock" class="hidden">
+          <div class="set-head">Mac のフォルダに保存 <span class="set-tag">この端末だけ</span></div>
+          <div class="set-group set-pad"><div id="vaultPanel" class="text-xs"></div></div>
+        </div>
         <div class="set-head">バックアップ</div>
         <div class="set-group set-pad">
           <p class="text-[11px] text-neutral-400 mb-2.5">カードはこのブラウザの中（localStorage）に保存されています。ブラウザのデータを消すと失われるので、ときどきエクスポートしておくと安心です。</p>
@@ -5095,6 +5101,9 @@
         this.sync = new CloudSync(this);
         this.sync.init();
         document.getElementById('syncBtn').addEventListener('click', (e) => { e.currentTarget.blur(); this.showSettingsModal('sync'); });
+        // Mac のフォルダに .md で保存（インストールしたアプリのときだけ。ほかの環境では何もしない）
+        this.vault = new FolderVault(this);
+        this.vault.init();
         // カードの履歴：枚数を読み込む（「前の版を見る」は、次に描いたときから出る）
         CARD_HIST.init(new Set([...this.cards, ...this.trash].map(c => c.id)));
         // 保存容量が残り少なければ知らせる
@@ -5153,6 +5162,7 @@
       saveAreas() {
         try { localStorage.setItem('indexcards_areas_v1', JSON.stringify(this.areas)); } catch (e) {}
         if (this.sync) this.sync.schedule();
+        if (this.vault) this.vault.schedule();
       }
 
       loadCurrentArea() {
@@ -5245,6 +5255,7 @@
         try {
           localStorage.setItem(key, JSON.stringify(value));
           if (this.sync) this.sync.schedule();
+          if (this.vault) this.vault.schedule();
           this.checkStorage();
           return true;
         } catch (e) {
@@ -15107,11 +15118,625 @@
       }
     }
 
+    // ============================================================
+    // Mac のフォルダに .md で保存（Obsidian のように）
+    //   ・Mac の Chrome で「アプリとしてインストール」したときだけ動く。iPhone・iPad・ふつうのブラウザでは何もしない
+    //   ・本体は今までどおり localStorage とクラウド同期。フォルダはその「写し」で、カードが変わるたびに書き直す
+    //   ・フォルダの .md をほかのアプリ（Obsidian など）で直したら、読み取ってカードに入れる（→ クラウドにも届く）
+    //   ・置き方：<フォルダ>/<エリア名>/<カード名>.md、画像は <フォルダ>/attachments/、消したカードは <フォルダ>/.trash/
+    //   ・どのファイルがどのカードかは、この端末の localStorage（indexcards_vault_index_v1）に覚える
+    // ============================================================
+    const VAULT_INDEX_KEY = 'indexcards_vault_index_v1';
+    const VAULT_ON_KEY = 'indexcards_vault_on';
+    const VAULT_IMG_DIR = 'attachments';
+    const VAULT_TRASH_DIR = '.trash';
+    const VAULT_NO_AREA = 'エリアなし';
+    const VAULT_QUIET_MS = 1500; // 書いている途中のファイルは読まない（最後の保存からこれだけたってから）
+
+    // フォルダの場所（ハンドル）は localStorage に入らないので、IndexedDB に置く
+    const VAULT_DB = {
+      open() {
+        if (this._p) return this._p;
+        this._p = new Promise(resolve => {
+          try {
+            const req = indexedDB.open('indexcards_vault', 1);
+            req.onupgradeneeded = () => { req.result.createObjectStore('kv'); };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+          } catch (e) { resolve(null); }
+        });
+        return this._p;
+      },
+      async get(k) {
+        const db = await this.open();
+        if (!db) return null;
+        return new Promise(res => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result || null); r.onerror = () => res(null); });
+      },
+      async set(k, v) {
+        const db = await this.open();
+        if (!db) return;
+        await new Promise(res => { const t = db.transaction('kv', 'readwrite'); if (v == null) t.objectStore('kv').delete(k); else t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = res; });
+      }
+    };
+
+    class FolderVault {
+      constructor(app) {
+        this.app = app;
+        this.root = null;
+        this.status = 'off'; // off / need-permission / on / error
+        this.message = '';
+        this.chain = Promise.resolve();
+        this.timer = null;
+        this.poll = null;
+        this.lastWrite = 0;
+        this.index = this.loadIndex();
+      }
+
+      // この端末で使えるか（フォルダを扱える Chrome 系 ＋ インストールしたアプリとして開いている）
+      static supported() { return typeof window.showDirectoryPicker === 'function' && window.isSecureContext; }
+      static isApp() {
+        try { if (localStorage.getItem('indexcards_vault_browser') === '1') return true; } catch (e) {} // 開発用：ブラウザのタブでも試せる
+        return ['standalone', 'window-controls-overlay', 'minimal-ui'].some(m => matchMedia(`(display-mode: ${m})`).matches);
+      }
+      get usable() { return FolderVault.supported() && FolderVault.isApp(); }
+      get isOn() { return this.status === 'on'; }
+
+      loadIndex() {
+        let x = null;
+        try { x = JSON.parse(localStorage.getItem(VAULT_INDEX_KEY) || 'null'); } catch (e) {}
+        if (!x || typeof x !== 'object') x = {};
+        return { cards: x.cards && typeof x.cards === 'object' ? x.cards : {}, images: x.images && typeof x.images === 'object' ? x.images : {}, ignore: x.ignore && typeof x.ignore === 'object' ? x.ignore : {} };
+      }
+      saveIndex() {
+        try { localStorage.setItem(VAULT_INDEX_KEY, JSON.stringify(this.index)); } catch (e) {}
+      }
+      resetIndex() {
+        this.index = { cards: {}, images: {}, ignore: {} };
+        this.saveIndex();
+      }
+
+      async init() {
+        this.render();
+        if (!this.usable) return;
+        let on = false;
+        try { on = localStorage.getItem(VAULT_ON_KEY) === '1'; } catch (e) {}
+        const handle = await VAULT_DB.get('root');
+        if (!on || !handle) { this.setStatus('off'); return; }
+        this.root = handle;
+        let perm = 'prompt';
+        try { perm = await handle.queryPermission({ mode: 'readwrite' }); } catch (e) {}
+        if (perm === 'granted') { this.start(); return; }
+        // 許可は、クリックしたときにしか求められない
+        this.setStatus('need-permission');
+        this.app.showToast(`フォルダ「${handle.name}」への保存を続けるには、許可が必要です`, 'つなぐ', () => this.reconnect(), 15000);
+      }
+
+      setStatus(s, msg = '') {
+        this.status = s;
+        this.message = msg;
+        this.render();
+      }
+
+      // ---------- つなぐ・やめる ----------
+      async choose() {
+        let handle;
+        try { handle = await window.showDirectoryPicker({ id: 'indexcards-vault', mode: 'readwrite' }); }
+        catch (e) { return; } // やめた
+        let same = false;
+        if (this.root) { try { same = await this.root.isSameEntry(handle); } catch (e) {} }
+        if (!same) this.resetIndex();
+        this.root = handle;
+        await VAULT_DB.set('root', handle);
+        try { localStorage.setItem(VAULT_ON_KEY, '1'); } catch (e) {}
+        this.start({ first: !same });
+      }
+
+      async reconnect() {
+        if (!this.root) return this.choose();
+        let perm = 'denied';
+        try { perm = await this.root.requestPermission({ mode: 'readwrite' }); } catch (e) {}
+        if (perm === 'granted') this.start();
+        else this.setStatus('need-permission', '許可されませんでした。「つなぐ」をもう一度押すか、フォルダを選び直してください');
+      }
+
+      async stop() {
+        this.unwatch();
+        this.root = null;
+        await VAULT_DB.set('root', null);
+        try { localStorage.removeItem(VAULT_ON_KEY); } catch (e) {}
+        this.resetIndex();
+        this.setStatus('off');
+        this.app.showToast('フォルダへの保存をやめました（フォルダの中のファイルはそのまま残ります）');
+      }
+
+      start(opts = {}) {
+        this.setStatus('on');
+        this.watch();
+        this.queue(async () => {
+          await this.scan({ first: !!opts.first });
+          await this.writeAll();
+          if (opts.first) this.app.showToast(`フォルダ「${this.root.name}」に保存しました（${this.app.cards.length}枚）`);
+        });
+      }
+
+      // 外の変更を見張る（FileSystemObserver があればそれを使い、なければ数秒ごとに見る）
+      watch() {
+        this.unwatch();
+        const kick = () => this.queue(() => this.scan());
+        if (typeof window.FileSystemObserver === 'function') {
+          try {
+            this.observer = new window.FileSystemObserver(() => { clearTimeout(this._obsT); this._obsT = setTimeout(kick, 400); });
+            this.observer.observe(this.root, { recursive: true }).catch(() => { this.observer = null; });
+          } catch (e) { this.observer = null; }
+        }
+        this.poll = setInterval(kick, this.observer ? 30000 : 4000);
+        this._onFocus = () => kick();
+        window.addEventListener('focus', this._onFocus);
+      }
+      unwatch() {
+        if (this.poll) clearInterval(this.poll);
+        this.poll = null;
+        if (this.observer) { try { this.observer.disconnect(); } catch (e) {} this.observer = null; }
+        if (this._onFocus) window.removeEventListener('focus', this._onFocus);
+        this._onFocus = null;
+      }
+
+      // 読み書きは1つずつ順番に（同じファイルを同時にさわらないように）
+      queue(fn) {
+        this.chain = this.chain.then(async () => {
+          if (!this.isOn || !this.root) return;
+          try { await fn(); }
+          catch (e) { this.onError(e); }
+        });
+        return this.chain;
+      }
+      onError(e) {
+        if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) {
+          this.unwatch();
+          this.setStatus('need-permission', 'フォルダへの許可が切れました');
+          this.app.showToast('フォルダへの許可が切れました', 'つなぐ', () => this.reconnect(), 15000);
+        } else if (e && e.name === 'NotFoundError') {
+          this.unwatch();
+          this.setStatus('error', 'フォルダが見つかりません（移動・削除・外付けディスクの取り外しなど）。選び直してください');
+        } else {
+          console.warn('[vault]', e);
+          this.message = 'フォルダの読み書きでエラーが出ました：' + ((e && e.message) || e);
+          this.render();
+        }
+      }
+
+      // カードが変わったら呼ばれる（saveCards・saveAreas・設定の保存）
+      schedule(delay = 600) {
+        if (!this.isOn) return;
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => this.queue(async () => { await this.scan(); await this.writeAll(); }), delay);
+      }
+
+      // ---------- ファイルの基本操作 ----------
+      async dirOf(path, create) {
+        let dir = this.root;
+        const segs = path.split('/').filter(Boolean);
+        segs.pop();
+        for (const s of segs) dir = await dir.getDirectoryHandle(s, { create });
+        return dir;
+      }
+      async fileHandle(path, create) {
+        const dir = await this.dirOf(path, create);
+        return dir.getFileHandle(path.split('/').pop(), { create });
+      }
+      async exists(path) {
+        try { await this.fileHandle(path, false); return true; } catch (e) { if (e && e.name === 'NotAllowedError') throw e; return false; }
+      }
+      async writeFile(path, data) {
+        const fh = await this.fileHandle(path, true);
+        const w = await fh.createWritable();
+        await w.write(data);
+        await w.close();
+        return (await fh.getFile()).lastModified;
+      }
+      async readFile(path) {
+        const fh = await this.fileHandle(path, false);
+        return fh.getFile();
+      }
+      async removeFile(path) {
+        const segs = path.split('/').filter(Boolean);
+        const name = segs.pop();
+        try {
+          const dir = await this.dirOf(path, false);
+          await dir.removeEntry(name);
+        } catch (e) { if (e && e.name === 'NotAllowedError') throw e; return; }
+        // 空になったフォルダも片付ける（中身があれば消えずにエラーになるので、そこで止める）
+        for (let i = segs.length; i > 0; i--) {
+          try {
+            let parent = this.root;
+            for (const s of segs.slice(0, i - 1)) parent = await parent.getDirectoryHandle(s);
+            await parent.removeEntry(segs[i - 1]);
+          } catch (e) { break; }
+        }
+      }
+      // 消したカードのファイルは、捨てずに .trash へ
+      async trashFile(path) {
+        let file;
+        try { file = await this.readFile(path); } catch (e) { return; }
+        const base = path.split('/').pop().replace(/\.md$/i, '');
+        const d = new Date();
+        const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+        await this.writeFile(`${VAULT_TRASH_DIR}/${base} ${stamp}.md`, await file.arrayBuffer());
+        await this.removeFile(path);
+      }
+      // フォルダの中の .md と画像をすべて（隠しフォルダ・.trash は見ない）
+      async listAll() {
+        const md = [], img = new Map();
+        const walk = async (dir, prefix, depth) => {
+          for await (const [name, h] of dir.entries()) {
+            if (name.startsWith('.')) continue;
+            const path = prefix ? `${prefix}/${name}` : name;
+            if (h.kind === 'directory') { if (depth < 8) await walk(h, path, depth + 1); }
+            else if (/\.(md|markdown)$/i.test(name)) md.push({ path, handle: h });
+            else if (/\.(jpe?g|png|gif|webp|bmp|avif)$/i.test(name)) img.set(path, h);
+          }
+        };
+        await walk(this.root, '', 0);
+        return { md, img };
+      }
+
+      // ---------- 書き出し ----------
+      areaFolder(card) {
+        const a = (card.areas || []).map(id => this.app.getArea(id)).find(Boolean);
+        return safeFileName(a ? a.name : VAULT_NO_AREA, VAULT_NO_AREA);
+      }
+
+      // ファイル名は、タイトルが変わらない限り同じものを使い続ける（Obsidian のリンクが名前で探すので、全体で重ならないように）
+      assignNames(cards) {
+        const used = new Set(), names = new Map();
+        const baseOf = (p) => p.split('/').pop().replace(/\.(md|markdown)$/i, '');
+        cards.forEach(c => {
+          const e = this.index.cards[c.id];
+          if (!e || !e.path) return;
+          const cur = baseOf(e.path), want = safeFileName(c.title);
+          // 外で直したファイル（keep）は、アプリで直すまでファイル名もそのまま
+          const untouched = e.adopt || (e.keep && c.updatedAt === e.at);
+          if ((untouched || cur === want || cur.startsWith(want + ' (')) && !used.has(cur.toLowerCase())) { names.set(c.id, cur); used.add(cur.toLowerCase()); }
+        });
+        cards.forEach(c => {
+          if (names.has(c.id)) return;
+          const base = safeFileName(c.title);
+          let name = base, n = 1;
+          while (used.has(name.toLowerCase())) name = `${base} (${++n})`;
+          names.set(c.id, name);
+          used.add(name.toLowerCase());
+        });
+        return names;
+      }
+
+      async writeImages(cards, imgFiles) {
+        const have = new Set([...imgFiles.keys()].filter(p => p.startsWith(VAULT_IMG_DIR + '/')).map(p => p.slice(VAULT_IMG_DIR.length + 1)));
+        for (const id of this.app.usedImageIds(cards)) {
+          const known = this.index.images[id];
+          if (known && have.has(known)) continue;
+          const rec = await IMG_DB.get(id);
+          if (!rec || !rec.blob) continue; // まだこの端末に届いていない画像（届いたら次に書く）
+          const name = `${id}.${imgExt(rec.type)}`;
+          if (!have.has(name)) await this.writeFile(`${VAULT_IMG_DIR}/${name}`, rec.blob);
+          this.index.images[id] = name;
+          have.add(name);
+        }
+      }
+
+      async writeAll() {
+        const app = this.app;
+        const { img } = await this.listAll();
+        await this.writeImages(app.cards, img);
+        const names = this.assignNames(app.cards);
+        const live = new Set();
+        let wrote = 0;
+        app.mdImageSrc = (id) => this.index.images[id] ? `../${VAULT_IMG_DIR}/${this.index.images[id]}` : '';
+        try {
+          for (const card of app.cards) {
+            live.add(card.id);
+            if (card.id === app.inlineEditId) continue; // 編集中は、終わってから
+            const path = `${this.areaFolder(card)}/${names.get(card.id)}.md`;
+            const md = app.cardToMarkdown(card, names);
+            const h = syncHash(md);
+            const e = this.index.cards[card.id];
+            // 外から読み込んだ直後：ファイルの書き方・置き場所はそのまま（Obsidian で書いている途中かもしれないので）
+            if (e && e.adopt) { e.hash = h; e.at = card.updatedAt; e.keep = true; delete e.adopt; continue; }
+            if (e && e.hash === h && (e.path === path || e.keep)) continue;
+            const mtime = await this.writeFile(path, md);
+            if (e && e.path && e.path !== path) await this.removeFile(e.path);
+            this.index.cards[card.id] = { path, hash: h, fhash: h, mtime, at: card.updatedAt };
+            wrote++;
+          }
+        } finally { app.mdImageSrc = null; }
+        // アプリで消したカード → ファイルは .trash へ
+        for (const [id, e] of Object.entries(this.index.cards)) {
+          if (live.has(id)) continue;
+          if (e && e.path) await this.trashFile(e.path);
+          delete this.index.cards[id];
+          wrote++;
+        }
+        this.saveIndex();
+        if (wrote) { this.lastWrite = Date.now(); this.render(); }
+      }
+
+      // ---------- 外で変わったファイルを読む ----------
+      async scan(opts = {}) {
+        const app = this.app;
+        const { md, img } = await this.listAll();
+        const byPath = new Map(Object.entries(this.index.cards).filter(([, e]) => e && e.path).map(([id, e]) => [e.path, id]));
+        const seen = new Set();
+        const changed = [], added = [];
+        const now = Date.now();
+        let busy = false;
+        // 1回目：覚えている場所のファイル
+        const others = [];
+        for (const f of md) {
+          const id = byPath.get(f.path);
+          if (!id) { others.push(f); continue; }
+          seen.add(id);
+          const file = await f.handle.getFile();
+          const e = this.index.cards[id];
+          if (file.lastModified === e.mtime) continue;
+          if (file.lastModified > now - VAULT_QUIET_MS) { busy = true; continue; }
+          const text = await file.text();
+          const th = syncHash(text);
+          if (th === e.hash || th === e.fhash) { e.mtime = file.lastModified; continue; }
+          changed.push({ id, path: f.path, text, mtime: file.lastModified, prevPath: e.path });
+        }
+        // 2回目：知らない場所のファイル（動かした・名前を変えた・新しく作った）
+        for (const f of others) {
+          const file = await f.handle.getFile();
+          if (this.index.ignore[f.path] === file.lastModified) continue;
+          if (file.lastModified > now - VAULT_QUIET_MS) { busy = true; continue; }
+          const text = await file.text();
+          const pc = mdParseFile(text, f.path.split('/').pop().replace(/\.(md|markdown)$/i, ''))[0];
+          const known = pc && pc.id && (app.cards.some(c => c.id === pc.id));
+          if (known && !seen.has(pc.id)) {
+            // このアプリのカード（名前を変えた・別のフォルダへ動かした、または初めてつないだフォルダ）
+            seen.add(pc.id);
+            const e = this.index.cards[pc.id];
+            changed.push({ id: pc.id, path: f.path, text, mtime: file.lastModified, prevPath: e ? e.path : null, fresh: !e });
+          } else {
+            added.push({ path: f.path, text, mtime: file.lastModified, hasId: pc && pc.id && !known ? pc.id : null });
+          }
+        }
+        // 見つからなくなったファイル → そのカードはゴミ箱へ
+        let missing = Object.keys(this.index.cards).filter(id => !seen.has(id) && app.cards.some(c => c.id === id));
+        if (missing.length >= 5 && missing.length > Object.keys(this.index.cards).length * 0.3) {
+          // 一度にたくさん消えたときは、カードを消さずにファイルを書き直す（フォルダの取り違えなどに備えて）
+          missing.forEach(id => { delete this.index.cards[id]; });
+          this.app.showToast(`フォルダから${missing.length}個のファイルが見つからなかったので、書き直しました`, null, null, 6000);
+          missing = [];
+        }
+        if (opts.first && added.length) {
+          const ok = window.confirm(`このフォルダには、ほかの Markdown が${added.length}個あります。カードとして読み込みますか？\n\n「キャンセル」にすると、それらのファイルには手を付けません。`);
+          if (!ok) { added.forEach(a => { this.index.ignore[a.path] = a.mtime; }); added.length = 0; }
+        }
+        if (busy) { clearTimeout(this._busyT); this._busyT = setTimeout(() => this.queue(() => this.scan()), VAULT_QUIET_MS + 300); }
+        if (!changed.length && !added.length && !missing.length) { this.saveIndex(); return; }
+        await this.applyFromFiles(changed, added, missing, img);
+      }
+
+      // 本文の画像を、画像の目印に置き換える（attachments の画像はそのまま同じ画像として、新しい画像は取り込む）
+      async readImages(item, img) {
+        const tokens = [], images = [];
+        if (!/!\[/.test(item.text)) return { tokens, images };
+        const known = new Map(Object.entries(this.index.images).map(([id, name]) => [name.toLowerCase(), id]));
+        item.text = item.text.replace(/!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)|!\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g, (m, alt, src, wiki) => {
+          let p = String(src || wiki || '').trim();
+          try { p = decodeURIComponent(p); } catch (e) {}
+          const id = known.get(p.split('/').pop().toLowerCase());
+          if (!id) return m;
+          tokens.push({ id, alt: String(alt || '').replace(/\\([\[\]\\])/g, '$1').trim() });
+          return `\n\n@@KIMG${tokens.length - 1}@@\n\n`;
+        });
+        const fin = () => { item.text = item.text.replace(/@@KIMG(\d+)@@/g, '@@IMG$1@@'); return { tokens, images }; };
+        if (!/!\[/.test(item.text)) return fin();
+        // 新しい画像：参照しているファイルだけを読む
+        const want = new Set();
+        item.text.replace(/!\[[^\]\n]*\]\(\s*<?([^)\s>]+)|!\[\[([^\]|#]+)/g, (m, a, b) => { let p = a || b || ''; try { p = decodeURIComponent(p); } catch (e) {} want.add(p.split('/').pop().toLowerCase()); return m; });
+        const blobs = new Map();
+        for (const [path, h] of img) {
+          if (want.has(path.split('/').pop().toLowerCase())) { try { blobs.set(path, await h.getFile()); } catch (e) {} }
+        }
+        // 既存の読み込み処理を使う（その目印は 0 から数えるので、attachments の分のあとにずらす）
+        const more = [];
+        const f = { path: item.path, text: item.text };
+        await this.app.resolveMarkdownImages([f], blobs, more, images);
+        const k = tokens.length;
+        item.text = f.text.replace(/@@IMG(\d+)@@/g, (m, i) => `@@IMG${+i + k}@@`);
+        tokens.push(...more);
+        return fin();
+      }
+
+      // 外の .md から、カードの中身を作る
+      async cardFromFile(item, img, base) {
+        const app = this.app;
+        const { tokens, images } = await this.readImages(item, img);
+        if (images.length) await app.storeImportedImages(images);
+        const pc = mdParseFile(item.text, item.path.split('/').pop().replace(/\.(md|markdown)$/i, ''))[0];
+        let html = app.mdTokensToFigures(pc.html, tokens);
+        // 画像の大きさは、もとのカードのものを残す（Markdown には書けないので）
+        if (base && /data-img=/.test(html) && /data-size=/.test(base.html || '')) {
+          const sizes = new Map();
+          (base.html || '').replace(/<figure[^>]*>/g, (tag) => { const i = tag.match(/data-img="([^"]+)"/), s = tag.match(/data-size="([^"]+)"/); if (i && s) sizes.set(i[1], s[1]); return tag; });
+          html = html.replace(/<figure[^>]*>/g, (tag) => { const i = tag.match(/data-img="([^"]+)"/); return i && sizes.has(i[1]) ? tag.replace(/data-size="[^"]*"/, `data-size="${sizes.get(i[1])}"`) : tag; });
+        }
+        return { pc, html };
+      }
+
+      // エリア名 → エリアのID（なければ作る）
+      areaIdFor(name, made) {
+        const n = String(name || '').trim();
+        if (!n || n === VAULT_NO_AREA) return null;
+        const app = this.app;
+        const hit = app.areas.find(a => a.name.toLowerCase() === n.toLowerCase() || safeFileName(a.name).toLowerCase() === n.toLowerCase());
+        if (hit) return hit.id;
+        const area = normalizeAreaList([{ id: 'area-' + Date.now().toString(36) + '-' + app.areas.length, name: n, ...app.nextAreaStyle() }])[0];
+        app.areas.push(area);
+        made.areas = true;
+        return area.id;
+      }
+
+      async applyFromFiles(changed, added, missing, img) {
+        const app = this.app;
+        const made = { areas: false };
+        const t = (v) => { const n = Date.parse(v); return isNaN(n) ? 0 : n; };
+        const byId = new Map(app.cards.map(c => [c.id, c]));
+        // リンク先を名前で探す（ファイル名・タイトル）
+        const byName = new Map();
+        const addName = (n, id) => { const k = String(n || '').trim().toLowerCase(); if (k && !byName.has(k)) byName.set(k, id); };
+        Object.entries(this.index.cards).forEach(([id, e]) => { if (e && e.path) addName(e.path.split('/').pop().replace(/\.(md|markdown)$/i, ''), id); });
+        app.cards.forEach(c => { addName(c.title, c.id); addName(safeFileName(c.title), c.id); });
+        const linkPlan = []; // [card, ids]
+        const dirOf = (p) => p.split('/').slice(0, -1).join('/');
+        let changedN = 0, addedN = 0, keptN = 0;
+
+        for (const item of changed) {
+          const card = byId.get(item.id);
+          if (!card) continue;
+          const e = this.index.cards[item.id];
+          if (card.id === app.inlineEditId) continue; // 編集中のカードは、あとで（ファイルの印を変えないので、また読まれる）
+          // 両方で変わっていたら、新しいほうを残す（負けたほうも失わないように：ファイルは .trash、カードは履歴へ）
+          const appChanged = !e || item.fresh || card.updatedAt !== e.at;
+          if (appChanged && t(card.updatedAt) > item.mtime) {
+            // 初めてつないだフォルダの古い書き出しなどは、黙って書き直す
+            if (!item.fresh) {
+              await this.writeFile(`${VAULT_TRASH_DIR}/${item.path.split('/').pop().replace(/\.(md|markdown)$/i, '')} (衝突 ${new Date(item.mtime).toLocaleString('ja-JP').replace(/[\/:]/g, '-')}).md`, item.text);
+              keptN++;
+            }
+            // 次の書き出しで、このファイルをアプリの内容で書き直す（動かしたファイルなら、正しい場所へ移す）
+            this.index.cards[item.id] = { path: item.path, mtime: item.mtime, hash: '', fhash: '', at: '' };
+            continue;
+          }
+          const { pc, html } = await this.cardFromFile(item, img, card);
+          if (card.title !== pc.title || card.html !== html) CARD_HIST.add(app.histSnapshot(card), 'sync');
+          card.title = pc.title;
+          card.html = html;
+          card.body = rtToPlain(html);
+          card.tags = tagsWithParents(pc.tags);
+          if (pc.status) card.status = pc.status;
+          card.source = pc.source || null;
+          if (pc.pinned && !card.pinnedAt) card.pinnedAt = new Date().toISOString();
+          if (!pc.pinned && card.pinnedAt) card.pinnedAt = null;
+          // エリア：フォルダを動かしたなら、動かした先のフォルダを優先
+          let areas = pc.areas.map(n => this.areaIdFor(n, made)).filter(Boolean);
+          const dir = dirOf(item.path);
+          if (item.prevPath && dirOf(item.prevPath) !== dir) {
+            const fa = dir ? this.areaIdFor(dir.split('/').pop(), made) : null;
+            const old = this.areaIdFor(dirOf(item.prevPath).split('/').pop(), made);
+            if (fa) areas = [fa, ...(areas.length ? areas : card.areas).filter(x => x !== fa && x !== old)];
+          }
+          if (areas.length) card.areas = [...new Set(areas)];
+          card.updatedAt = new Date(item.mtime).toISOString();
+          linkPlan.push([card, pc.links]);
+          this.index.cards[card.id] = { path: item.path, mtime: item.mtime, fhash: syncHash(item.text), hash: '', at: card.updatedAt, adopt: true };
+          changedN++;
+        }
+
+        const stamp = Date.now().toString(36);
+        for (const [i, item] of added.entries()) {
+          const { pc, html } = await this.cardFromFile(item, img, null);
+          const dir = dirOf(item.path);
+          let areas = pc.areas.map(n => this.areaIdFor(n, made)).filter(Boolean);
+          if (!areas.length && dir) { const fa = this.areaIdFor(dir.split('/').pop(), made); if (fa) areas = [fa]; }
+          if (!areas.length) areas = [app.currentArea !== ALL_AREAS ? app.currentArea : app.areas[0].id];
+          const created = pc.created || new Date(item.mtime);
+          let id = item.hasId || `card-md-${stamp}-${i}`;
+          if (byId.has(id) || app.trash.some(c => c.id === id)) id = `card-md-${stamp}-${i}`;
+          const card = {
+            id, title: pc.title, tags: tagsWithParents(pc.tags), accent: app.config.accentTheme, areas, source: pc.source,
+            date: fmtDotDate(created), createdAt: created.toISOString(), updatedAt: new Date(item.mtime).toISOString(),
+            html, body: rtToPlain(html), links: [], status: pc.status || 'permanent', pinnedAt: pc.pinned ? new Date().toISOString() : null
+          };
+          app.cards.unshift(card);
+          byId.set(id, card);
+          addName(item.path.split('/').pop().replace(/\.(md|markdown)$/i, ''), id);
+          addName(card.title, id);
+          linkPlan.push([card, pc.links]);
+          // ID の入っていないファイルは書き直さない（Obsidian で書いている途中かもしれないので）。アプリで直したときに入る
+          this.index.cards[id] = { path: item.path, mtime: item.mtime, fhash: syncHash(item.text), hash: '', at: card.updatedAt, adopt: true };
+          delete this.index.ignore[item.path];
+          addedN++;
+        }
+
+        // リンク（両側をそろえる）
+        linkPlan.forEach(([card, names]) => {
+          const want = new Set();
+          (names || []).forEach(n => { const id = byName.get(String(n).split('|')[0].split('#')[0].trim().toLowerCase()); if (id && id !== card.id && byId.has(id)) want.add(id); });
+          const before = new Set(card.links || []);
+          before.forEach(id => { if (!want.has(id)) { const o = byId.get(id); if (o) o.links = (o.links || []).filter(x => x !== card.id); } });
+          want.forEach(id => { const o = byId.get(id); if (o && !(o.links || []).includes(card.id)) o.links = [...(o.links || []), card.id]; });
+          card.links = [...want];
+        });
+
+        // 外で消したファイル → カードはゴミ箱へ（30日間は戻せる）
+        let trashedN = 0;
+        const del = missing.filter(id => id !== app.inlineEditId);
+        del.forEach(id => { delete this.index.cards[id]; });
+        if (made.areas) app.saveAreas();
+        if (del.length) trashedN = app.moveToTrash(del); // この中で saveCards される
+        else if (changedN || addedN) app.saveCards();
+        this.saveIndex();
+        if (changedN || addedN || trashedN) app.onRemoteChange();
+        const parts = [];
+        if (changedN) parts.push(`${changedN}枚を更新`);
+        if (addedN) parts.push(`${addedN}枚を追加`);
+        if (trashedN) parts.push(`${trashedN}枚をゴミ箱へ`);
+        if (keptN) parts.push(`${keptN}枚はアプリの内容を残しました（ファイルの内容は .trash に）`);
+        if (parts.length) app.showToast(`フォルダの変更を読み込みました：${parts.join('・')}`, null, null, 4000);
+      }
+
+      // ---------- 設定画面 ----------
+      render() {
+        const block = document.getElementById('vaultBlock');
+        const el = document.getElementById('vaultPanel');
+        if (!block || !el) return;
+        // iPhone・iPad・Safari など、フォルダを扱えない環境では何も出さない
+        if (!FolderVault.supported()) { block.classList.add('hidden'); return; }
+        block.classList.remove('hidden');
+        const btn = (act, label, extra = '') => `<button type="button" data-vault="${act}" class="flex-1 py-2 rounded-xl ${extra || 'bg-black/5 dark:bg-white/[0.08] hover:bg-black/[0.08] dark:hover:bg-white/[0.12]'} text-xs font-semibold transition">${label}</button>`;
+        const esc = (s) => rtEscape(String(s || ''));
+        let html = '';
+        if (!FolderVault.isApp()) {
+          html = `<p class="text-[11px] text-neutral-400">Chrome のメニューから、このページを「アプリとしてインストール」して開くと、カードを Mac のフォルダに .md で保存できます（Obsidian のように）。ブラウザのタブ・iPhone・iPad では、今までどおりです。</p>`;
+        } else if (this.status === 'on') {
+          const n = Object.keys(this.index.cards).length;
+          const when = this.lastWrite ? `　最後の書き込み ${new Date(this.lastWrite).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : '';
+          html = `<p class="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100 mb-1">保存先：${esc(this.root && this.root.name)}</p>
+            <p class="text-[11px] text-neutral-400 mb-2.5">${n}枚を .md で保存しています${when}。フォルダの .md をほかのアプリで直すと、数秒でカードに入ります。<br>エリアごとのフォルダに分け、画像は attachments、消したカードは .trash に入ります。</p>
+            <div class="flex gap-2">${btn('rescan', '今すぐ読み直す')}${btn('choose', 'フォルダを変える')}${btn('stop', 'やめる', 'bg-red-500/10 hover:bg-red-500/15 text-red-600 dark:text-red-400')}</div>`;
+        } else if (this.status === 'need-permission') {
+          html = `<p class="text-[11px] text-neutral-400 mb-2.5">フォルダ「${esc(this.root && this.root.name)}」に保存するには、許可が必要です。許可のときに「毎回許可する」を選ぶと、次からは聞かれません。</p>
+            <div class="flex gap-2">${btn('reconnect', 'つなぐ', 'bg-appleBlue text-white hover:opacity-90')}${btn('choose', 'フォルダを選び直す')}${btn('stop', 'やめる')}</div>`;
+        } else {
+          html = `<p class="text-[11px] text-neutral-400 mb-2.5">選んだフォルダに、カードを1枚ずつ .md で保存し続けます。Obsidian の保管庫（vault）を選べば、そのまま Obsidian で読み書きできます。クラウド同期は今までどおり動き、iPhone・iPad の変更もこのフォルダに入ります。この設定はこの Mac だけです。</p>
+            <div class="flex gap-2">${btn('choose', 'フォルダを選ぶ', 'bg-appleBlue text-white hover:opacity-90')}</div>`;
+        }
+        if (this.message) html += `<p class="text-[11px] text-red-500 mt-2">${esc(this.message)}</p>`;
+        el.innerHTML = html;
+        if (!el._bound) {
+          el._bound = true;
+          el.addEventListener('click', (ev) => {
+            const b = ev.target.closest('[data-vault]');
+            if (!b) return;
+            const act = b.dataset.vault;
+            if (act === 'choose') this.choose();
+            else if (act === 'reconnect') this.reconnect();
+            else if (act === 'stop') { if (window.confirm('フォルダへの保存をやめますか？（フォルダの中のファイルはそのまま残ります）')) this.stop(); }
+            else if (act === 'rescan') { this.message = ''; this.queue(async () => { await this.scan(); await this.writeAll(); this.app.showToast('フォルダを読み直しました'); }); }
+          });
+        }
+      }
+    }
+
     let cardApp;
     window.addEventListener('DOMContentLoaded', () => {
       cardApp = new CardDeckApp();
       window.cardApp = cardApp;
       if (window.lucide) window.lucide.createIcons();
+      // アプリとしてインストールできるように（file:// で開いたときは何もしない）
+      if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
     });
   </script>
 </body>
